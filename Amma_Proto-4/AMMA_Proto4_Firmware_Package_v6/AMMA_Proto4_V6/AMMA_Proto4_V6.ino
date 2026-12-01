@@ -1,836 +1,316 @@
-/*
-  AMMA Proto 4 - V5 Improved
-  ESP32-S3 + ADS1115 + MPU6050 + SSD1306 OLED
 
-  Channel 1:
-    field1 = Left piezo raw ADC
-    field2 = Right piezo raw ADC
-    field3 = Acceleration X
-    field4 = Acceleration Y
-    field5 = Acceleration Z
-    field6 = Gyroscope X
-    field7 = Gyroscope Y
-    field8 = Gyroscope Z
+#include <Arduino.h>
 
-  Channel 2:
-    field1 = Activity code
-    field2 = Maternal motion flag
-    field3 = Left event flag
-    field4 = Right event flag
-    field5 = Combined event flag
-    field6 = Combined event count
+#include "config.h"
+#include "amma_types.h"
 
-  IMPORTANT:
-  - Replace credentials with your own locally.
-  - Rotate previously exposed Wi-Fi and ThingSpeak credentials.
-  - TLS certificate verification is disabled in this prototype.
-  - Event thresholds are experimental.
-  - This firmware does not confirm fetal kicks.
-  - HTTPS uploads remain synchronous and can interrupt sampling.
-*/
-
-#include <Wire.h>
-#include <WiFi.h>
-#include <WiFiClientSecure.h>
-#include <HTTPClient.h>
-
-#include <Adafruit_GFX.h>
-#include <Adafruit_SSD1306.h>
-#include <Adafruit_ADS1X15.h>
-#include <Adafruit_MPU6050.h>
-#include <Adafruit_Sensor.h>
-
-#include <math.h>
-#include <stdio.h>
-#include <string.h>
-
+#include "sensor_manager.h"
+#include "signal_processor.h"
 #include "activity_classifier.h"
+#include "piezo_event_detector.h"
+#include "cloud_manager.h"
+#include "oled_display.h"
 
-// ---------------- USER CONFIGURATION ----------------
+using namespace amma;
 
-static const char WIFI_SSID[] = "Moto101";
-static const char WIFI_PASSWORD[] = "223334444";
-
-static const char TS_WRITE_KEY_CH1[] =
-    "ZDEJVDDDIPH8IVH4";
-
-static const char TS_WRITE_KEY_CH2[] =
-    "9N652OLQA3BP1KE1";
-
-static const unsigned long TS_CHANNEL_ID_CH1 = 3465279;
-static const unsigned long TS_CHANNEL_ID_CH2 = 3604886;
 
 // --------------------------------------------------
+// Module instances
+// --------------------------------------------------
 
-namespace cfg {
+SensorManager sensorManager;
+SignalProcessor signalProcessor;
+ActivityClassifier activityClassifier;
+PiezoEventDetector piezoDetector;
+CloudManager cloudManager;
+OLEDDisplay oledDisplay;
 
-constexpr int SDA_PIN = 8;
-constexpr int SCL_PIN = 9;
 
-constexpr uint8_t OLED_ADDR = 0x3C;
-constexpr uint8_t ADS_ADDR = 0x48;
-constexpr uint8_t MPU_ADDR = 0x68;
+// --------------------------------------------------
+// Runtime data
+// --------------------------------------------------
 
-constexpr uint32_t I2C_HZ = 400000;
+SensorSample latestSensorSample;
 
-constexpr uint32_t SAMPLE_PERIOD_US = 10000;
-constexpr uint32_t SERIAL_PERIOD_MS = 100;
-constexpr uint32_t OLED_PERIOD_MS = 250;
+RMSData latestRMS;
+ActivityResult latestActivity;
 
-constexpr uint32_t WIFI_RETRY_MS = 10000;
-constexpr uint32_t TS_INTERVAL_MS = 20000;
+EventCounters latestEventCounters;
+EventDetectorStatus latestPiezoStatus;
 
-// Piezo detector parameters.
-// Tune only using marked and controlled test recordings.
+CloudManagerStatus latestCloudStatus;
 
-constexpr float EVENT_THRESHOLD_COUNTS = 2500.0f;
-constexpr float BASELINE_ALPHA = 0.01f;
+SystemState systemState = SystemState::STARTING;
 
-constexpr uint16_t EVENT_CONFIRM_SAMPLES = 2;
-constexpr uint32_t EVENT_REFRACTORY_MS = 500;
-constexpr uint32_t EVENT_WINDOW_MS = 250;
 
-}  // namespace cfg
+// --------------------------------------------------
+// Sampling diagnostics
+// --------------------------------------------------
 
-Adafruit_SSD1306 oled(128, 64, &Wire, -1);
-Adafruit_ADS1115 ads;
-Adafruit_MPU6050 imu;
+uint32_t nextSampleTimeUs = 0;
 
-WiFiClientSecure secureClient;
-HTTPClient http;
+uint32_t totalSamples = 0;
+uint32_t missedSampleDeadlines = 0;
 
-act::Classifier classifier;
+uint32_t lastSampleTimestampUs = 0;
 
-// ---------------- DATA STRUCTURES ----------------
+float measuredSampleRateHz = 0.0f;
 
-struct SensorFrame {
-  uint32_t t_ms = 0;
 
-  int16_t piezoL = 0;
-  int16_t piezoR = 0;
+// --------------------------------------------------
+// Utility
+// --------------------------------------------------
 
-  float ax = 0.0f;
-  float ay = 0.0f;
-  float az = 0.0f;
+void updateMeasuredSampleRate(
+    uint32_t currentTimestampUs
+) {
+    if (lastSampleTimestampUs != 0) {
+        const uint32_t deltaUs =
+            currentTimestampUs - lastSampleTimestampUs;
 
-  float gx = 0.0f;
-  float gy = 0.0f;
-  float gz = 0.0f;
-};
-
-struct EventDetector {
-  float baseline = 0.0f;
-  float residualPeak = 0.0f;
-
-  uint16_t aboveCount = 0;
-
-  uint32_t eventStartMs = 0;
-  uint32_t lastEventMs = 0;
-
-  bool initialized = false;
-  bool active = false;
-  bool eventFlag = false;
-
-  uint32_t eventCount = 0;
-
-  void update(int16_t raw, uint32_t nowMs) {
-    eventFlag = false;
-
-    if (!initialized) {
-      baseline = raw;
-      initialized = true;
-      return;
+        if (deltaUs > 0) {
+            measuredSampleRateHz =
+                1000000.0f / (float)deltaUs;
+        }
     }
 
-    const float residual =
-        static_cast<float>(raw) - baseline;
-
-    const float magnitude = fabsf(residual);
-
-    if (!active) {
-      // Slow baseline tracking.
-      // Do not update baseline excessively during a transient.
-      if (magnitude < cfg::EVENT_THRESHOLD_COUNTS) {
-        baseline +=
-            cfg::BASELINE_ALPHA *
-            (static_cast<float>(raw) - baseline);
-      }
-
-      if (magnitude >= cfg::EVENT_THRESHOLD_COUNTS) {
-        if (aboveCount == 0) {
-          eventStartMs = nowMs;
-          residualPeak = magnitude;
-        } else if (magnitude > residualPeak) {
-          residualPeak = magnitude;
-        }
-
-        if (aboveCount < 65535) {
-          ++aboveCount;
-        }
-
-        if (aboveCount >= cfg::EVENT_CONFIRM_SAMPLES &&
-            (nowMs - lastEventMs >=
-             cfg::EVENT_REFRACTORY_MS)) {
-
-          active = true;
-          eventFlag = true;
-
-          ++eventCount;
-          lastEventMs = nowMs;
-        }
-      } else {
-        aboveCount = 0;
-        residualPeak = 0.0f;
-      }
-    } else {
-      if (magnitude > residualPeak) {
-        residualPeak = magnitude;
-      }
-
-      if (nowMs - eventStartMs >= cfg::EVENT_WINDOW_MS) {
-        active = false;
-        aboveCount = 0;
-        residualPeak = 0.0f;
-      }
-    }
-  }
-};
-
-// ---------------- GLOBAL STATE ----------------
-
-SensorFrame frame;
-
-EventDetector leftDetector;
-EventDetector rightDetector;
-
-bool wifiOK = false;
-bool ch1OK = false;
-bool ch2OK = false;
-
-long ch1Entry = 0;
-long ch2Entry = 0;
-
-uint32_t lastWifiAttemptMs = 0;
-uint32_t lastCh1Ms = 0;
-uint32_t lastCh2Ms = 0;
-
-uint32_t lastSerialMs = 0;
-uint32_t lastOledMs = 0;
-
-uint32_t combinedEventCount = 0;
-uint32_t lastCombinedEventMs = 0;
-
-bool maternalMotionFlag = false;
-
-bool leftEventThisInterval = false;
-bool rightEventThisInterval = false;
-bool combinedEventThisInterval = false;
-
-uint8_t currentActivityCode = 0;
-
-uint32_t sampleCount = 0;
-uint32_t missedSampleSlots = 0;
-
-uint32_t nextSampleUs = 0;
-
-// ---------------- ACTIVITY HELPERS ----------------
-
-static const char* activityLabel() {
-  return act::label(classifier.activity());
+    lastSampleTimestampUs = currentTimestampUs;
 }
 
-static uint8_t activityCode() {
-  switch (classifier.activity()) {
-    case act::Activity::Sitting:
-      return 1;
 
-    case act::Activity::Standing:
-      return 2;
+void updateDisplay() {
+    DisplayData displayData;
 
-    case act::Activity::Walking:
-      return 3;
+    displayData.systemState = systemState;
+    displayData.activity = latestActivity;
+    displayData.rms = latestRMS;
+    displayData.eventCounters = latestEventCounters;
+    displayData.cloudStatus = latestCloudStatus;
 
-    case act::Activity::Lying:
-      return 4;
-
-    case act::Activity::SitStand:
-      return 5;
-
-    case act::Activity::Moving:
-      return 6;
-
-    default:
-      return 0;
-  }
+    oledDisplay.update(displayData);
 }
 
-static bool isMaternalMotion() {
-  const act::Activity a = classifier.activity();
 
-  return a == act::Activity::Walking ||
-         a == act::Activity::SitStand ||
-         a == act::Activity::Moving;
+void updateCloudSnapshot() {
+    AMMAData cloudSnapshot;
+
+    cloudSnapshot.sensorSample = latestSensorSample;
+    cloudSnapshot.activity = latestActivity;
+    cloudSnapshot.piezoStatus = latestPiezoStatus;
+    cloudSnapshot.eventCounters = latestEventCounters;
+
+    cloudManager.queueData(cloudSnapshot);
 }
 
-// ---------------- CONFIGURATION ----------------
 
-static bool credentialsConfigured() {
-  return strcmp(
-             WIFI_SSID,
-             "YOUR_2_4_GHZ_WIFI_SSID") != 0 &&
-         strcmp(
-             WIFI_PASSWORD,
-             "YOUR_WIFI_PASSWORD") != 0 &&
-         strcmp(
-             TS_WRITE_KEY_CH1,
-             "YOUR_CHANNEL_1_WRITE_KEY") != 0 &&
-         strcmp(
-             TS_WRITE_KEY_CH2,
-             "YOUR_CHANNEL_2_WRITE_KEY") != 0;
-}
-
-static void halt(const char* message) {
-  Serial.println(message);
-
-  for (;;) {
-    delay(1000);
-  }
-}
-
-// ---------------- SENSOR ACQUISITION ----------------
-
-bool readSensors() {
-  sensors_event_t a;
-  sensors_event_t g;
-  sensors_event_t temp;
-
-  // Adafruit_MPU6050 getEvent() returns void.
-  // Sensor initialization is checked in setup().
-  imu.getEvent(&a, &g, &temp);
-
-  frame.t_ms = millis();
-
-  frame.piezoL =
-      ads.readADC_SingleEnded(1);  // A1 = LEFT
-
-  frame.piezoR =
-      ads.readADC_SingleEnded(0);  // A0 = RIGHT
-
-  frame.ax = a.acceleration.x;
-  frame.ay = a.acceleration.y;
-  frame.az = a.acceleration.z;
-
-  frame.gx = g.gyro.x;
-  frame.gy = g.gyro.y;
-  frame.gz = g.gyro.z;
-
-  return true;
-}
-
-// ---------------- WIFI ----------------
-
-// Non-blocking connection initiation.
-// This function does not wait for Wi-Fi to connect.
-
-void startWiFiConnection() {
-  if (!credentialsConfigured()) {
-    Serial.println("#CONFIG_WARNING,credentials_not_set");
-    return;
-  }
-
-  if (WiFi.status() == WL_CONNECTED) {
-    wifiOK = true;
-    return;
-  }
-
-  wifiOK = false;
-
-  Serial.println("#WIFI_CONNECT_START");
-
-  WiFi.mode(WIFI_STA);
-  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-}
-
-void updateWiFiStatus() {
-  wifiOK = WiFi.status() == WL_CONNECTED;
-
-  if (wifiOK) {
-    return;
-  }
-
-  const uint32_t nowMs = millis();
-
-  if (nowMs - lastWifiAttemptMs >= cfg::WIFI_RETRY_MS) {
-    lastWifiAttemptMs = nowMs;
-    startWiFiConnection();
-  }
-}
-
-// ---------------- THINGSPEAK ----------------
-
-bool sendThingSpeak(
-    unsigned long channelId,
-    const char* writeKey,
-    const char* channelName,
-    const String& fields,
-    long& entryId) {
-
-  if (WiFi.status() != WL_CONNECTED) {
-    Serial.print("#");
-    Serial.print(channelName);
-    Serial.println("_SKIP_WIFI");
-
-    return false;
-  }
-
-  // Prototype only.
-  // Certificate verification is disabled.
-  secureClient.setInsecure();
-
-  const String url =
-      String("https://api.thingspeak.com/update?api_key=") +
-      writeKey + "&" + fields;
-
-  http.setTimeout(5000);
-
-  if (!http.begin(secureClient, url)) {
-    Serial.print("#");
-    Serial.print(channelName);
-    Serial.println("_HTTP_BEGIN_FAIL");
-
-    return false;
-  }
-
-  const int httpCode = http.GET();
-
-  const String response = http.getString();
-
-  http.end();
-
-  entryId = response.toInt();
-
-  const bool ok =
-      httpCode == HTTP_CODE_OK &&
-      entryId > 0;
-
-  Serial.print("#UPLOAD,");
-  Serial.print(channelName);
-
-  Serial.print(",channel=");
-  Serial.print(channelId);
-
-  Serial.print(",http=");
-  Serial.print(httpCode);
-
-  Serial.print(",response=");
-  Serial.print(response);
-
-  Serial.print(",status=");
-  Serial.println(ok ? "OK" : "FAIL");
-
-  return ok;
-}
-
-void uploadChannel1() {
-  char fields[256];
-
-  snprintf(
-      fields,
-      sizeof(fields),
-      "field1=%d&field2=%d"
-      "&field3=%.3f&field4=%.3f&field5=%.3f"
-      "&field6=%.4f&field7=%.4f&field8=%.4f",
-      frame.piezoL,
-      frame.piezoR,
-      frame.ax,
-      frame.ay,
-      frame.az,
-      frame.gx,
-      frame.gy,
-      frame.gz
-  );
-
-  ch1OK = sendThingSpeak(
-      TS_CHANNEL_ID_CH1,
-      TS_WRITE_KEY_CH1,
-      "C1",
-      String(fields),
-      ch1Entry
-  );
-}
-
-void uploadChannel2() {
-  char fields[180];
-
-  snprintf(
-      fields,
-      sizeof(fields),
-      "field1=%u&field2=%u"
-      "&field3=%u&field4=%u"
-      "&field5=%u&field6=%lu",
-      currentActivityCode,
-      maternalMotionFlag ? 1 : 0,
-      leftEventThisInterval ? 1 : 0,
-      rightEventThisInterval ? 1 : 0,
-      combinedEventThisInterval ? 1 : 0,
-      static_cast<unsigned long>(combinedEventCount)
-  );
-
-  ch2OK = sendThingSpeak(
-      TS_CHANNEL_ID_CH2,
-      TS_WRITE_KEY_CH2,
-      "C2",
-      String(fields),
-      ch2Entry
-  );
-
-  leftEventThisInterval = false;
-  rightEventThisInterval = false;
-  combinedEventThisInterval = false;
-}
-
-// ---------------- SERIAL OUTPUT ----------------
-
-void printSerialRow() {
-  Serial.print(frame.t_ms);
-  Serial.print(',');
-
-  Serial.print(activityLabel());
-  Serial.print(',');
-
-  Serial.print(frame.piezoL);
-  Serial.print(',');
-
-  Serial.print(frame.piezoR);
-  Serial.print(',');
-
-  Serial.print(frame.ax, 3);
-  Serial.print(',');
-
-  Serial.print(frame.ay, 3);
-  Serial.print(',');
-
-  Serial.print(frame.az, 3);
-  Serial.print(',');
-
-  Serial.print(frame.gx, 4);
-  Serial.print(',');
-
-  Serial.print(frame.gy, 4);
-  Serial.print(',');
-
-  Serial.print(frame.gz, 4);
-  Serial.print(',');
-
-  Serial.print(leftEventThisInterval ? 1 : 0);
-  Serial.print(',');
-
-  Serial.print(rightEventThisInterval ? 1 : 0);
-  Serial.print(',');
-
-  Serial.print(combinedEventThisInterval ? 1 : 0);
-  Serial.print(',');
-
-  Serial.print(combinedEventCount);
-  Serial.print(',');
-
-  Serial.print(wifiOK ? 1 : 0);
-  Serial.print(',');
-
-  Serial.print(ch1OK ? 1 : 0);
-  Serial.print(',');
-
-  Serial.print(ch2OK ? 1 : 0);
-  Serial.print(',');
-
-  Serial.println(missedSampleSlots);
-}
-
-// ---------------- OLED ----------------
-
-void drawOLED() {
-  oled.clearDisplay();
-
-  oled.setTextColor(SSD1306_WHITE);
-  oled.setTextSize(1);
-
-  oled.setCursor(0, 0);
-
-  oled.print("W:");
-  oled.print(wifiOK ? "OK " : "-- ");
-
-  oled.print(" C1:");
-  oled.print(ch1OK ? "OK" : "--");
-
-  oled.print(" C2:");
-  oled.print(ch2OK ? "OK" : "--");
-
-  oled.setCursor(0, 8);
-  oled.print("ACT: ");
-  oled.print(activityLabel());
-
-  oled.setCursor(0, 16);
-
-  oled.print("PL:");
-  oled.print(frame.piezoL);
-
-  oled.print(" PR:");
-  oled.print(frame.piezoR);
-
-  oled.setCursor(0, 24);
-
-  oled.print("ACC ");
-  oled.print(frame.ax, 1);
-  oled.print(",");
-  oled.print(frame.ay, 1);
-  oled.print(",");
-  oled.print(frame.az, 1);
-
-  oled.setCursor(0, 32);
-
-  oled.print("GYR ");
-  oled.print(frame.gx, 2);
-  oled.print(",");
-  oled.print(frame.gy, 2);
-  oled.print(",");
-  oled.print(frame.gz, 2);
-
-  oled.setCursor(0, 40);
-
-  oled.print("LE:");
-  oled.print(leftEventThisInterval ? "1" : "0");
-
-  oled.print(" RE:");
-  oled.print(rightEventThisInterval ? "1" : "0");
-
-  oled.print(" CE:");
-  oled.print(combinedEventCount);
-
-  oled.setCursor(0, 48);
-
-  oled.print("Samp:");
-  oled.print(sampleCount);
-
-  oled.print(" Miss:");
-  oled.print(missedSampleSlots);
-
-  oled.setCursor(0, 56);
-
-  oled.print("C1#");
-  oled.print(ch1Entry);
-
-  oled.print(" C2#");
-  oled.print(ch2Entry);
-
-  oled.display();
-}
-
-// ---------------- SETUP ----------------
+// --------------------------------------------------
+// Setup
+// --------------------------------------------------
 
 void setup() {
-  Serial.begin(115200);
-  delay(400);
+    Serial.begin(cfg::SERIAL_BAUD_RATE);
 
-  Serial.println();
-  Serial.println("========================================");
-  Serial.println("AMMA PROTO 4 V5 IMPROVED");
-  Serial.println("ESP32-S3 + IMU + PIEZO + OLED + CLOUD");
-  Serial.println("========================================");
+    delay(300);
 
-  Serial.println(
-      "#CSV,time_ms,activity,PL,PR,"
-      "ax,ay,az,gx,gy,gz,"
-      "LE,RE,CE,CE_count,W,C1,C2,missed_slots"
-  );
+    Serial.println();
+    Serial.println("================================");
+    Serial.println(" AMMA V6 - Maternal Monitoring");
+    Serial.println("================================");
 
-  Wire.begin(cfg::SDA_PIN, cfg::SCL_PIN);
-  Wire.setClock(cfg::I2C_HZ);
+    systemState = SystemState::INITIALIZING;
 
-  Serial.println("#I2C_OK,SDA=8,SCL=9");
+    // SensorManager initializes the I2C bus.
+    const bool sensorsReady =
+        sensorManager.begin();
 
-  if (!oled.begin(
-          SSD1306_SWITCHCAPVCC,
-          cfg::OLED_ADDR)) {
-    halt("#OLED_FAIL");
-  }
+    // OLED is initialized after Wire.
+    const bool oledReady =
+        oledDisplay.begin();
 
-  Serial.println("#OLED_OK,address=0x3C");
+    if (oledReady) {
+        oledDisplay.showStartup(
+            "Sensor initialization"
+        );
+    }
 
-  if (!ads.begin(cfg::ADS_ADDR, &Wire)) {
-    halt("#ADS_FAIL");
-  }
+    signalProcessor.reset();
+    activityClassifier.reset();
+    piezoDetector.reset();
 
-  ads.setGain(GAIN_ONE);
-  ads.setDataRate(RATE_ADS1115_860SPS);
+    cloudManager.begin();
 
-  Serial.println(
-      "#ADS_OK,address=0x48,A1=LEFT,A0=RIGHT"
-  );
+    if (sensorsReady) {
+        systemState = SystemState::RUNNING;
 
-  if (!imu.begin(cfg::MPU_ADDR, &Wire)) {
-    halt("#MPU_FAIL");
-  }
+        Serial.println(
+            "[SYSTEM] Required sensors initialized"
+        );
+    } else {
+        systemState = SystemState::DEGRADED;
 
-  imu.setAccelerometerRange(MPU6050_RANGE_8_G);
-  imu.setGyroRange(MPU6050_RANGE_500_DEG);
-  imu.setFilterBandwidth(MPU6050_BAND_21_HZ);
+        Serial.println(
+            "[SYSTEM] One or more sensors failed"
+        );
+    }
 
-  Serial.println("#MPU_OK,address=0x68");
+    if (oledReady) {
+        oledDisplay.showStartup(
+            "AMMA V6 Ready"
+        );
+    }
 
-  oled.clearDisplay();
-  oled.setTextColor(SSD1306_WHITE);
-  oled.setTextSize(1);
-
-  oled.setCursor(0, 0);
-  oled.println("AMMA PROTO 4 V5");
-  oled.println("Starting...");
-  oled.display();
-
-  if (credentialsConfigured()) {
-    startWiFiConnection();
-  } else {
-    Serial.println(
-        "#CONFIG_WARNING,fill_credentials_before_cloud"
-    );
-  }
-
-  const uint32_t nowMs = millis();
-
-  nextSampleUs =
-      micros() + cfg::SAMPLE_PERIOD_US;
-
-  lastCh1Ms = nowMs;
-
-  // First Channel 2 upload after 10 seconds.
-  lastCh2Ms = nowMs - 10000;
-
-  lastWifiAttemptMs = nowMs;
-
-  Serial.println("#READY");
-  Serial.println(
-      "#CH1=sensor_values;CH2=activity_event_summary"
-  );
+    nextSampleTimeUs = micros();
 }
 
-// ---------------- MAIN LOOP ----------------
+
+// --------------------------------------------------
+// Main loop
+// --------------------------------------------------
 
 void loop() {
-  const uint32_t nowUs = micros();
+    const uint32_t nowUs = micros();
 
-  if ((int32_t)(nowUs - nextSampleUs) >= 0) {
-    const uint32_t lateness =
-        nowUs - nextSampleUs;
+    // ----------------------------------------------
+    // Scheduled sensor acquisition
+    // ----------------------------------------------
 
-    if (lateness > cfg::SAMPLE_PERIOD_US) {
-      missedSampleSlots +=
-          lateness / cfg::SAMPLE_PERIOD_US;
+    if ((int32_t)(nowUs - nextSampleTimeUs) >= 0) {
 
-      nextSampleUs =
-          nowUs + cfg::SAMPLE_PERIOD_US;
-    } else {
-      nextSampleUs +=
-          cfg::SAMPLE_PERIOD_US;
-    }
+        nextSampleTimeUs +=
+            cfg::SAMPLE_PERIOD_US;
 
-    if (readSensors()) {
-      ++sampleCount;
+        // Detect a missed sampling deadline.
+        const uint32_t currentUs = micros();
 
-      act::Sample s{
-        frame.ax,
-        frame.ay,
-        frame.az,
-        frame.gx,
-        frame.gy,
-        frame.gz
-      };
+        if ((int32_t)(
+                currentUs - nextSampleTimeUs
+            ) >= 0) {
 
-      classifier.push(s);
-
-      currentActivityCode = activityCode();
-
-      maternalMotionFlag =
-          isMaternalMotion();
-
-      leftDetector.update(
-          frame.piezoL,
-          frame.t_ms
-      );
-
-      rightDetector.update(
-          frame.piezoR,
-          frame.t_ms
-      );
-
-      if (leftDetector.eventFlag) {
-        leftEventThisInterval = true;
-
-        Serial.print("#EVENT,LE,t_ms=");
-        Serial.print(frame.t_ms);
-
-        Serial.print(",peak_counts=");
-        Serial.println(leftDetector.residualPeak);
-      }
-
-      if (rightDetector.eventFlag) {
-        rightEventThisInterval = true;
-
-        Serial.print("#EVENT,RE,t_ms=");
-        Serial.print(frame.t_ms);
-
-        Serial.print(",peak_counts=");
-        Serial.println(rightDetector.residualPeak);
-      }
-
-      // Merge left/right triggers within 300 ms.
-      // This is a mechanical-event candidate count,
-      // not a validated fetal-kick count.
-
-      if (leftDetector.eventFlag ||
-          rightDetector.eventFlag) {
-
-        if (lastCombinedEventMs == 0 ||
-            frame.t_ms - lastCombinedEventMs > 300) {
-
-          ++combinedEventCount;
-          lastCombinedEventMs = frame.t_ms;
+            missedSampleDeadlines++;
         }
 
-        combinedEventThisInterval = true;
-      }
+        const bool sensorReadOK =
+            sensorManager.readSensors(
+                latestSensorSample
+            );
+
+        totalSamples++;
+
+        updateMeasuredSampleRate(
+            latestSensorSample.timestampUs
+        );
+
+        // ------------------------------------------
+        // IMU signal processing
+        // ------------------------------------------
+
+        if (latestSensorSample.imu.status ==
+            SensorStatus::OK) {
+
+            signalProcessor.processIMU(
+                latestSensorSample.imu
+            );
+
+            latestRMS =
+                signalProcessor.getRMS();
+
+            latestActivity =
+                activityClassifier.classify(
+                    latestRMS,
+                    latestSensorSample.imu
+                );
+        }
+
+        // ------------------------------------------
+        // Piezo event detection
+        // ------------------------------------------
+
+        piezoDetector.process(
+            latestSensorSample.piezo
+        );
+
+        latestEventCounters =
+            piezoDetector.getCounters();
+
+        latestPiezoStatus =
+            piezoDetector.getStatus();
+
+        // ------------------------------------------
+        // Serial diagnostics
+        // ------------------------------------------
+
+        if (cfg::SERIAL_DIAGNOSTICS_ENABLED) {
+            Serial.print("[SAMPLE] ");
+
+            Serial.print("N=");
+            Serial.print(totalSamples);
+
+            Serial.print(" Rate=");
+            Serial.print(measuredSampleRateHz, 1);
+
+            Serial.print("Hz Missed=");
+            Serial.print(missedSampleDeadlines);
+
+            Serial.print(" AccRMS=");
+            Serial.print(latestRMS.accRMS, 3);
+
+            Serial.print(" GyroRMS=");
+            Serial.print(latestRMS.gyroRMS, 3);
+
+            Serial.print(" L=");
+            Serial.print(latestEventCounters.left);
+
+            Serial.print(" R=");
+            Serial.print(latestEventCounters.right);
+
+            Serial.print(" Combined=");
+            Serial.println(
+                latestEventCounters.combined
+            );
+        }
+
+        // Keep the latest snapshot ready for cloud use.
+        updateCloudSnapshot();
+
+        // Record acquisition result for diagnostics.
+        if (!sensorReadOK) {
+            if (systemState == SystemState::RUNNING) {
+                systemState = SystemState::DEGRADED;
+            }
+        }
     }
-  }
 
-  const uint32_t nowMs = millis();
+    // ----------------------------------------------
+    // OLED refresh
+    // ----------------------------------------------
 
-  if (nowMs - lastSerialMs >=
-      cfg::SERIAL_PERIOD_MS) {
+    updateDisplay();
 
-    lastSerialMs = nowMs;
-    printSerialRow();
-  }
+    // ----------------------------------------------
+    // Cloud manager
+    // ----------------------------------------------
 
-  if (nowMs - lastOledMs >=
-      cfg::OLED_PERIOD_MS) {
+    // WARNING:
+    // cloudManager.update() currently performs
+    // synchronous HTTP requests. It can block this
+    // loop and interrupt the intended sampling rate.
+    //
+    // Do not treat V6 sampling performance as validated
+    // until cloud transmission is moved to a dedicated
+    // worker task with safe data synchronization.
+    cloudManager.update();
 
-    lastOledMs = nowMs;
-    drawOLED();
-  }
+    latestCloudStatus =
+        cloudManager.getStatus();
 
-  updateWiFiStatus();
+    // ----------------------------------------------
+    // Cooperative scheduling
+    // ----------------------------------------------
 
-  if (credentialsConfigured() &&
-      nowMs - lastCh1Ms >=
-      cfg::TS_INTERVAL_MS) {
-
-    lastCh1Ms = nowMs;
-    uploadChannel1();
-  }
-
-  if (credentialsConfigured() &&
-      nowMs - lastCh2Ms >=
-      cfg::TS_INTERVAL_MS) {
-
-    lastCh2Ms = nowMs;
-    uploadChannel2();
-  }
+    // Avoid a busy-spin when the next sample is not due.
+    if ((int32_t)(
+            micros() - nextSampleTimeUs
+        ) < 0) {
+        delayMicroseconds(100);
+    }
 }
